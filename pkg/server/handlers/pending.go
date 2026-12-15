@@ -21,12 +21,16 @@ type PendingFile struct {
 
 // PendingTransfer is the IPC-visible view of a transfer awaiting a decision.
 type PendingTransfer struct {
-	ID          string        `json:"pendingId"`
-	SenderAlias string        `json:"senderAlias"`
-	SenderIP    string        `json:"senderIp"`
-	Clipboard   bool          `json:"clipboard"`
-	Files       []PendingFile `json:"files"`
-	CreatedAt   int64         `json:"createdAt"`
+	ID                 string        `json:"pendingId"`
+	SenderAlias        string        `json:"senderAlias"`
+	SenderIP           string        `json:"senderIp"`
+	SenderFingerprint  string        `json:"senderFingerprint,omitempty"`
+	VerifiedClientCert string        `json:"verifiedClientCert,omitempty"`
+	SenderModel        string        `json:"senderModel,omitempty"`
+	SenderDeviceType   string        `json:"senderDeviceType,omitempty"`
+	Clipboard          bool          `json:"clipboard"`
+	Files              []PendingFile `json:"files"`
+	CreatedAt          int64         `json:"createdAt"`
 }
 
 type pendingEntry struct {
@@ -143,9 +147,11 @@ func (h *ReceiveHandler) awaitIPCDecision(t PendingTransfer, timeout time.Durati
 	id, ch := h.pending.Add(t)
 	defer h.pending.Remove(id)
 	h.logger.Infof("Transfer awaiting external decision (pendingId=%s)", id)
-	fmt.Fprintf(os.Stderr, "\n━━ Incoming transfer from %s awaits an external decision (pendingId=%s, default: reject after %ds) ━━\n",
-		t.SenderAlias, id, int(timeout.Seconds()))
-	os.Stderr.Sync()
+	if !h.config.Quiet {
+		fmt.Fprintf(os.Stderr, "\n━━ Incoming transfer from %s awaits an external decision (pendingId=%s, default: reject after %ds) ━━\n",
+			t.SenderAlias, id, int(timeout.Seconds()))
+		os.Stderr.Sync()
+	}
 	select {
 	case accept := <-ch:
 		if !accept {

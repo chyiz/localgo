@@ -1,7 +1,11 @@
 package server
 
 import (
+	"bytes"
 	"context"
+	"crypto/tls"
+	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -11,8 +15,12 @@ import (
 	"time"
 
 	"github.com/bethropolis/localgo/pkg/config"
+	"github.com/bethropolis/localgo/pkg/crypto"
+	"github.com/bethropolis/localgo/pkg/events"
 	"github.com/bethropolis/localgo/pkg/history"
 	"github.com/bethropolis/localgo/pkg/logging"
+	"github.com/bethropolis/localgo/pkg/model"
+	"github.com/bethropolis/localgo/pkg/server/handlers"
 )
 
 func TestSecurityMiddleware_Origin(t *testing.T) {
@@ -174,5 +182,104 @@ func TestSecurityMiddleware_SubnetAllowlist(t *testing.T) {
 		if w.Code != tt.want {
 			t.Errorf("remote %s: got %d, want %d", tt.remote, w.Code, tt.want)
 		}
+	}
+}
+
+func TestServer_VerifiedClientCertOnPendingTransfer(t *testing.T) {
+	srvSec, err := crypto.GenerateSecurityContext("server", nil)
+	if err != nil {
+		t.Fatalf("server sec: %v", err)
+	}
+	cliSec, err := crypto.GenerateSecurityContext("client", nil)
+	if err != nil {
+		t.Fatalf("client sec: %v", err)
+	}
+	getCert, err := cliSec.ClientCertificateFunc()
+	if err != nil {
+		t.Fatalf("client cert func: %v", err)
+	}
+
+	cfg := &config.Config{
+		Port:            0,
+		BindAddress:     "127.0.0.1",
+		HttpsEnabled:    true,
+		SecurityContext: srvSec,
+		DownloadDir:     t.TempDir(),
+		HistoryFile:     history.DisabledSentinel,
+		Alias:           "Receiver",
+		Quiet:           true,
+	}
+	broker := events.NewBroker()
+	sub, unsub := broker.Subscribe()
+	defer unsub()
+
+	srv := NewServer(cfg, logging.NewQuiet())
+	srv.SetEventBroker(broker)
+	srv.SetTransferHookEnabled(true)
+
+	ready := make(chan struct{}, 1)
+	errCh := make(chan error, 1)
+	go func() { errCh <- srv.Start(context.Background(), ready) }()
+	select {
+	case <-ready:
+	case err := <-errCh:
+		t.Fatalf("server failed: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("server did not become ready")
+	}
+	defer srv.RequestShutdown()
+
+	client := &http.Client{
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{
+				InsecureSkipVerify:   true,
+				GetClientCertificate: getCert,
+			},
+		},
+	}
+
+	body, _ := json.Marshal(model.PrepareUploadRequestDto{
+		Info: model.InfoDto{
+			Alias:       "Phone",
+			Version:     "2.1",
+			Fingerprint: "spoofed-fingerprint",
+		},
+		Files: map[string]model.FileDto{
+			"f1": {ID: "f1", FileName: "hello.txt", Size: 5, FileType: "text/plain"},
+		},
+	})
+	respCh := make(chan int, 1)
+	go func() {
+		resp, err := client.Post(fmt.Sprintf("https://127.0.0.1:%d/api/localsend/v2/prepare-upload", cfg.Port), "application/json", bytes.NewReader(body))
+		if err != nil {
+			respCh <- -1
+			return
+		}
+		resp.Body.Close()
+		respCh <- resp.StatusCode
+	}()
+
+	select {
+	case ev := <-sub:
+		if ev.Type != events.TypeTransferPending {
+			t.Fatalf("event type = %q, want %q", ev.Type, events.TypeTransferPending)
+		}
+		pt, ok := ev.Data.(handlers.PendingTransfer)
+		if !ok {
+			t.Fatalf("event data type = %T, want handlers.PendingTransfer", ev.Data)
+		}
+		if pt.VerifiedClientCert != cliSec.CertificateHash {
+			t.Fatalf("VerifiedClientCert = %q, want %q", pt.VerifiedClientCert, cliSec.CertificateHash)
+		}
+		if pt.SenderFingerprint != "spoofed-fingerprint" {
+			t.Fatalf("SenderFingerprint = %q, want spoofed-fingerprint", pt.SenderFingerprint)
+		}
+		srv.PendingRegistry().Decide(pt.ID, false)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for transfer_pending event")
+	}
+
+	if code := <-respCh; code != http.StatusForbidden {
+		t.Fatalf("status = %d, want 403", code)
 	}
 }

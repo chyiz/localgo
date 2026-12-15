@@ -7,6 +7,7 @@ import (
 
 	"github.com/bethropolis/localgo/pkg/cli"
 	"github.com/bethropolis/localgo/pkg/config"
+	"github.com/bethropolis/localgo/pkg/events"
 	"github.com/bethropolis/localgo/pkg/httputil"
 	"github.com/bethropolis/localgo/pkg/logging"
 	"github.com/bethropolis/localgo/pkg/model"
@@ -19,6 +20,12 @@ type DiscoveryHandler struct {
 	registryService *services.RegistryService
 	sendService     *services.SendService
 	logger          *logging.Logger
+	broker          PublishBroker
+}
+
+// SetEventBroker enables publishing device_discovered events on /register.
+func (h *DiscoveryHandler) SetEventBroker(broker PublishBroker) {
+	h.broker = broker
 }
 
 // NewDiscoveryHandler creates a new DiscoveryHandler.
@@ -106,6 +113,9 @@ func (h *DiscoveryHandler) RegisterHandler(w http.ResponseWriter, r *http.Reques
 
 	device := model.NewDevice(requestDto, httputil.RemoteIP(r), requestDto.Port, requestDto.Protocol == model.ProtocolTypeHTTPS)
 	h.registryService.RegisterDevice(device)
+	if h.broker != nil {
+		h.broker.Publish(events.TypeDeviceDiscovered, device)
+	}
 
 	h.logger.Infof("Received /register request from %s: Alias=%s, Fingerprint=%.8s...", r.RemoteAddr, cli.Sanitize(requestDto.Alias), requestDto.Fingerprint)
 

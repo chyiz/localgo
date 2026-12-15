@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/bethropolis/localgo/pkg/config"
+	"github.com/bethropolis/localgo/pkg/events"
 	"github.com/bethropolis/localgo/pkg/httputil"
 	"github.com/bethropolis/localgo/pkg/logging"
 	"github.com/bethropolis/localgo/pkg/model"
@@ -28,6 +29,12 @@ type V3Handler struct {
 	sendService     *services.SendService
 	nonceService    *services.NonceService
 	logger          *logging.Logger
+	broker          PublishBroker
+}
+
+// SetEventBroker enables publishing device_discovered events on /v3/register.
+func (h *V3Handler) SetEventBroker(broker PublishBroker) {
+	h.broker = broker
 }
 
 // NewV3Handler creates a new V3Handler.
@@ -140,6 +147,9 @@ func (h *V3Handler) RegisterHandler(w http.ResponseWriter, r *http.Request) {
 		Download:    requestDto.HasWebInterface,
 	}, httputil.RemoteIP(r), requestDto.Port, isHTTPS)
 	h.registryService.RegisterDevice(device)
+	if h.broker != nil {
+		h.broker.Publish(events.TypeDeviceDiscovered, device)
+	}
 
 	h.logger.Infof("Received /v3/register request from %s: Alias=%s", r.RemoteAddr, requestDto.Alias)
 

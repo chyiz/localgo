@@ -197,6 +197,7 @@ func isAllowedOrigin(origin, requestHost string) bool {
 func (s *Server) configureRoutes() {
 	// Discovery Handlers (Phase 1)
 	discoveryHandler := handlers.NewDiscoveryHandler(s.config, s.registryService, s.sendService, s.logger)
+	discoveryHandler.SetEventBroker(s.eventBroker)
 	s.router.HandleFunc("GET /api/localsend/v1/info", discoveryHandler.InfoHandler)
 	s.router.HandleFunc("GET /api/localsend/v2/info", discoveryHandler.InfoHandler)
 	s.router.HandleFunc("POST /api/localsend/v1/register", discoveryHandler.RegisterHandler)
@@ -234,6 +235,7 @@ func (s *Server) configureRoutes() {
 	// above are aliased to the v2 handlers: the v3 DTOs differ only in the
 	// info block (token/hasWebInterface), which the handlers already accept.
 	v3Handler := handlers.NewV3Handler(s.config, s.registryService, s.sendService, s.nonceService, s.logger)
+	v3Handler.SetEventBroker(s.eventBroker)
 	s.router.HandleFunc("POST /api/localsend/v3/nonce", v3Handler.NonceHandler)
 	s.router.HandleFunc("POST /api/localsend/v3/register", v3Handler.RegisterHandler)
 
@@ -298,12 +300,12 @@ func (s *Server) Start(ctx context.Context, readyChan chan<- struct{}) error {
 		if err != nil {
 			return fmt.Errorf("failed to bind port: %w", err)
 		}
-
-		actualPort := ln.Addr().(*net.TCPAddr).Port
-		s.config.Port = actualPort
-		addr = fmt.Sprintf("%s:%d", bindHost, actualPort)
+	}
+	if tcpAddr, ok := ln.Addr().(*net.TCPAddr); ok && tcpAddr.Port != s.config.Port {
+		s.config.Port = tcpAddr.Port
+		addr = fmt.Sprintf("%s:%d", bindHost, tcpAddr.Port)
 		s.httpServer.Addr = addr
-		s.logger.Infof("Server bound to port %d", actualPort)
+		s.logger.Infof("Server bound to port %d", tcpAddr.Port)
 	}
 
 	serverErrChan := make(chan error, 1)
@@ -332,6 +334,7 @@ func (s *Server) Start(ctx context.Context, readyChan chan<- struct{}) error {
 		}
 		s.httpServer.TLSConfig = &tls.Config{
 			Certificates: []tls.Certificate{cert},
+			ClientAuth:   tls.RequestClientCert,
 			MinVersion:   tls.VersionTLS12,
 		}
 
@@ -409,4 +412,9 @@ func (s *Server) Shutdown(ctx context.Context) error {
 // GetSendService returns the SendService instance.
 func (s *Server) GetSendService() *services.SendService {
 	return s.sendService
+}
+
+// GetRegistryService returns the RegistryService instance.
+func (s *Server) GetRegistryService() *services.RegistryService {
+	return s.registryService
 }

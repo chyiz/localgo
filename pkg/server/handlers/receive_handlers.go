@@ -2,6 +2,8 @@ package handlers
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -120,6 +122,11 @@ func (h *ReceiveHandler) PrepareUploadHandlerV2(w http.ResponseWriter, r *http.R
 
 	// Extract IP from RemoteAddr early
 	senderIP, _, _ := net.SplitHostPort(r.RemoteAddr)
+	verifiedCert := verifiedClientCertFingerprint(r)
+	senderModel := ""
+	if requestDto.Info.DeviceModel != nil {
+		senderModel = cli.Sanitize(*requestDto.Info.DeviceModel)
+	}
 
 	sender := model.DeviceInfo{
 		Alias:       cli.Sanitize(requestDto.Info.Alias),
@@ -162,9 +169,13 @@ func (h *ReceiveHandler) PrepareUploadHandlerV2(w http.ResponseWriter, r *http.R
 			if !isTrusted {
 				if h.pending != nil {
 					accepted := h.awaitIPCDecision(PendingTransfer{
-						SenderAlias: cli.Sanitize(requestDto.Info.Alias),
-						SenderIP:    senderIP,
-						Clipboard:   true,
+						SenderAlias:        cli.Sanitize(requestDto.Info.Alias),
+						SenderIP:           senderIP,
+						SenderFingerprint:  sender.Fingerprint,
+						VerifiedClientCert: verifiedCert,
+						SenderModel:        senderModel,
+						SenderDeviceType:   string(sender.DeviceType),
+						Clipboard:          true,
 						Files: []PendingFile{{
 							ID:   clipboardFileID,
 							Name: "clipboard message",
@@ -200,8 +211,10 @@ func (h *ReceiveHandler) PrepareUploadHandlerV2(w http.ResponseWriter, r *http.R
 				h.logger.Warnf("Clipboard write failed (%v), saving text as file instead", err)
 			} else {
 				h.logger.Infof("Clipboard message from %s accepted and copied", sanitizedAlias)
-				fmt.Fprintln(os.Stderr, "✓ Copied to clipboard!")
-				os.Stderr.Sync()
+				if !h.config.Quiet {
+					fmt.Fprintln(os.Stderr, "✓ Copied to clipboard!")
+					os.Stderr.Sync()
+				}
 				h.logTransfer(sanitizedAlias, senderIP, "<clipboard>", "<clipboard>", int64(len(clipboardMessage)), "text/plain", history.StatusClipboard)
 				h.runExecHook("<clipboard>", "<clipboard>", sanitizedAlias, senderIP, int64(len(clipboardMessage)))
 				h.publishComplete("<clipboard>", sanitizedAlias, senderIP, "<clipboard>", int64(len(clipboardMessage)), "text/plain")
@@ -218,8 +231,10 @@ func (h *ReceiveHandler) PrepareUploadHandlerV2(w http.ResponseWriter, r *http.R
 			return
 		}
 		h.logger.Infof("Clipboard message from %s saved to %s", sanitizedAlias, clipboardFilePath)
-		fmt.Fprintln(os.Stderr, "✓ Saved clipboard to file")
-		os.Stderr.Sync()
+		if !h.config.Quiet {
+			fmt.Fprintln(os.Stderr, "✓ Saved clipboard to file")
+			os.Stderr.Sync()
+		}
 		h.logTransfer(sanitizedAlias, senderIP, "clipboard.txt", clipboardFilePath, int64(len(clipboardMessage)), "text/plain", history.StatusClipboard)
 		h.runExecHook(clipboardFilePath, "clipboard.txt", sanitizedAlias, senderIP, int64(len(clipboardMessage)))
 		h.publishComplete("clipboard.txt", sanitizedAlias, senderIP, clipboardFilePath, int64(len(clipboardMessage)), "text/plain")
@@ -286,9 +301,13 @@ func (h *ReceiveHandler) PrepareUploadHandlerV2(w http.ResponseWriter, r *http.R
 			var accepted bool
 			if h.pending != nil {
 				accepted = h.awaitIPCDecision(PendingTransfer{
-					SenderAlias: sender.Alias,
-					SenderIP:    sender.IP,
-					Files:       pendingFilesFromDTO(requestDto.Files),
+					SenderAlias:        sender.Alias,
+					SenderIP:           sender.IP,
+					SenderFingerprint:  sender.Fingerprint,
+					VerifiedClientCert: verifiedCert,
+					SenderModel:        senderModel,
+					SenderDeviceType:   string(sender.DeviceType),
+					Files:              pendingFilesFromDTO(requestDto.Files),
 				}, promptTimeout)
 			} else {
 				// Never queue behind an active prompt: the sender would hang
@@ -361,6 +380,16 @@ func (h *ReceiveHandler) CancelHandler(w http.ResponseWriter, r *http.Request) {
 		h.logger.Infof("/cancel received for already-closed session %s — treating as success.", reqSessionId)
 	}
 	w.WriteHeader(http.StatusOK)
+}
+
+// verifiedClientCertFingerprint returns the lowercase hex SHA-256 fingerprint
+// of the TLS client certificate presented on r, or "" when none was presented.
+func verifiedClientCertFingerprint(r *http.Request) string {
+	if r == nil || r.TLS == nil || len(r.TLS.PeerCertificates) == 0 {
+		return ""
+	}
+	sum := sha256.Sum256(r.TLS.PeerCertificates[0].Raw)
+	return hex.EncodeToString(sum[:])
 }
 
 // sanitizeName strips ASCII control characters (0x00–0x1F) from filenames
