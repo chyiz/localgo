@@ -39,12 +39,14 @@ type sendConfig struct {
 	memFiles []memFile
 	// remoteNames overrides the filename the receiver sees for a local
 	// path (e.g. temp directory zips sent under a clean "<dir>.zip" name).
-	remoteNames map[string]string
-	exclude     []string
-	verify      bool
-	retries     int
-	retriesSet  bool
-	rateLimit   int64
+	remoteNames    map[string]string
+	exclude        []string
+	verify         bool
+	retries        int
+	retriesSet     bool
+	rateLimit      int64
+	progress       func(file string, done, total int64)
+	nonInteractive bool
 }
 
 type memFile struct {
@@ -94,6 +96,17 @@ func WithRetries(n int) SendOption {
 // all concurrent workers.
 func WithRateLimit(bytesPerSec int64) SendOption {
 	return func(c *sendConfig) { c.rateLimit = bytesPerSec }
+}
+
+// WithProgress invokes fn with cumulative bytes sent for each file as it uploads.
+func WithProgress(fn func(file string, done, total int64)) SendOption {
+	return func(c *sendConfig) { c.progress = fn }
+}
+
+// WithNonInteractive disables terminal progress bars and interactive stdin PIN
+// prompts, suitable for headless daemons and GUI frontends.
+func WithNonInteractive(enabled bool) SendOption {
+	return func(c *sendConfig) { c.nonInteractive = enabled }
 }
 
 // applyRemoteNameOverrides rewrites fileMap destinations for explicitly
@@ -561,7 +574,8 @@ func SendToDevice(ctx context.Context, cfg *config.Config, device *model.Device,
 		return fmt.Errorf("failed to marshal prepare dto: %w", err)
 	}
 
-	prepareResponse, usedPIN, err := doPrepare(ctx, client, device, scheme, cfg, jsonData, logger)
+	nonInteractive := cfg.Quiet || sc.nonInteractive
+	prepareResponse, usedPIN, err := doPrepare(ctx, client, device, scheme, cfg, jsonData, nonInteractive, logger)
 	if err != nil {
 		if errors.Is(err, errClipboardAccepted) {
 			logger.Info("Clipboard message accepted by receiver, no upload needed")
@@ -588,10 +602,9 @@ func SendToDevice(ctx context.Context, cfg *config.Config, device *model.Device,
 		}
 	}()
 
-	// Progress bars render on stderr; in JSON mode stdout must stay pure
-	// NDJSON, so skip the TUI and emit track events instead.
+	// Progress bars render on stderr; in JSON or non-interactive mode, skip the TUI.
 	var mp *cli.MultiProgress
-	if !cli.JSONMode() {
+	if !cli.JSONMode() && !nonInteractive {
 		mp = cli.NewMultiProgress(int64(len(prepareResponse.Files)))
 	}
 
@@ -627,6 +640,16 @@ func SendToDevice(ctx context.Context, cfg *config.Config, device *model.Device,
 				trackProgress = cli.EmitProgressTracker(displayName, fileSize, trackProgress)
 				cli.EmitEvent(cli.IPCEvent{Type: cli.EventTransferStart, File: displayName, Total: fileSize})
 			}
+			if sc.progress != nil {
+				prev := trackProgress
+				name, sz, cb := displayName, fileSize, sc.progress
+				trackProgress = func(done int64) {
+					if prev != nil {
+						prev(done)
+					}
+					cb(name, done, sz)
+				}
+			}
 
 			wg.Add(1)
 			go func(fID, tkn string, rdr *memReadSeekCloser, sz int64, name string, track func(int64)) {
@@ -661,6 +684,16 @@ func SendToDevice(ctx context.Context, cfg *config.Config, device *model.Device,
 			if cli.JSONMode() {
 				trackProgress = cli.EmitProgressTracker(displayName, fileSize, trackProgress)
 				cli.EmitEvent(cli.IPCEvent{Type: cli.EventTransferStart, File: displayName, Total: fileSize})
+			}
+			if sc.progress != nil {
+				prev := trackProgress
+				name, sz, cb := displayName, fileSize, sc.progress
+				trackProgress = func(done int64) {
+					if prev != nil {
+						prev(done)
+					}
+					cb(name, done, sz)
+				}
 			}
 
 			wg.Add(1)
@@ -753,7 +786,7 @@ func postPrepare(ctx context.Context, client *http.Client, device *model.Device,
 // doPrepare runs /prepare-upload, handling the receiver's PIN challenge: on
 // 401 it asks for a PIN once (interactive TTY only) and retries a single time.
 // It returns the PIN that should be used for the subsequent uploads.
-func doPrepare(ctx context.Context, client *http.Client, device *model.Device, scheme string, cfg *config.Config, jsonData []byte, logger *logging.Logger) (*model.PrepareUploadResponseDto, string, error) {
+func doPrepare(ctx context.Context, client *http.Client, device *model.Device, scheme string, cfg *config.Config, jsonData []byte, nonInteractive bool, logger *logging.Logger) (*model.PrepareUploadResponseDto, string, error) {
 	pin := cfg.PIN
 	status, body, err := postPrepare(ctx, client, device, scheme, pin, jsonData)
 	if err != nil {
@@ -761,6 +794,9 @@ func doPrepare(ctx context.Context, client *http.Client, device *model.Device, s
 	}
 
 	if status == http.StatusUnauthorized {
+		if nonInteractive {
+			return nil, pin, fmt.Errorf("prepare request failed with status: %s (PIN required)", http.StatusText(status))
+		}
 		entered, ok := promptForPIN(fmt.Sprintf("%s requires a PIN", device.Alias))
 		if !ok {
 			return nil, pin, fmt.Errorf("prepare request failed with status: %s (PIN required)", http.StatusText(status))

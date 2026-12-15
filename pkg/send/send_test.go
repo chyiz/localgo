@@ -206,3 +206,45 @@ func TestUploadStream_EscapesPIN(t *testing.T) {
 		t.Errorf("pin = %q, want %q", gotPIN, pin)
 	}
 }
+
+func TestSendToDevice_WithProgressAndNonInteractive(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/localsend/v2/prepare-upload":
+			var req model.PrepareUploadRequestDto
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			files := make(map[string]string, len(req.Files))
+			for id := range req.Files {
+				files[id] = "tok"
+			}
+			_ = json.NewEncoder(w).Encode(model.PrepareUploadResponseDto{SessionID: "sess-p", Files: files})
+		case "/api/localsend/v2/upload":
+			_, _ = io.Copy(io.Discard, r.Body)
+			w.WriteHeader(http.StatusOK)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	payload := strings.Repeat("a", 8192)
+	filePath := writeTempFile(t, "progress.txt", payload)
+	device := receiverFor(t, srv)
+
+	var lastFile string
+	var lastDone, lastTotal int64
+	err := SendToDevice(context.Background(), testSendConfig(), device, []string{filePath}, testLoggerSend,
+		WithNonInteractive(true),
+		WithProgress(func(file string, done, total int64) {
+			lastFile = file
+			lastDone = done
+			lastTotal = total
+		}),
+	)
+	if err != nil {
+		t.Fatalf("SendToDevice failed: %v", err)
+	}
+	if lastFile != "progress.txt" || lastDone != int64(len(payload)) || lastTotal != int64(len(payload)) {
+		t.Fatalf("progress got (%q, %d, %d), want (%q, %d, %d)", lastFile, lastDone, lastTotal, "progress.txt", len(payload), len(payload))
+	}
+}
