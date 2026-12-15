@@ -49,6 +49,13 @@ type Server struct {
 	pendingRegistry *handlers.PendingRegistry
 	// eventBroker, when set, receives transfer activity for IPC/SSE streaming.
 	eventBroker *events.Broker
+	// customListener, when set via SetListener, is used instead of net.Listen.
+	customListener net.Listener
+}
+
+// SetListener supplies a pre-bound net.Listener (useful for tests or socket activation).
+func (s *Server) SetListener(ln net.Listener) {
+	s.customListener = ln
 }
 
 // SetEventBroker enables streaming of transfer activity to IPC/SSE consumers.
@@ -288,17 +295,22 @@ func (s *Server) Start(ctx context.Context, readyChan chan<- struct{}) error {
 		BaseContext:       func(net.Listener) context.Context { return s.shutdownCtx },
 	}
 
-	ln, err := net.Listen("tcp", addr)
-	if err != nil {
-		// Port occupied – retry with port 0 (OS assigns free port)
-		s.logger.Warnf("Port %d is busy, binding to a free port", s.config.Port)
-		cli.Notify("LocalGo: Port Changed",
-			fmt.Sprintf("Port %d was busy. Now running on a different port.", s.config.Port))
-
-		addr = fmt.Sprintf("%s:0", bindHost)
+	var ln net.Listener
+	if s.customListener != nil {
+		ln = s.customListener
+	} else {
 		ln, err = net.Listen("tcp", addr)
 		if err != nil {
-			return fmt.Errorf("failed to bind port: %w", err)
+			// Port occupied – retry with port 0 (OS assigns free port)
+			s.logger.Warnf("Port %d is busy, binding to a free port", s.config.Port)
+			cli.Notify("LocalGo: Port Changed",
+				fmt.Sprintf("Port %d was busy. Now running on a different port.", s.config.Port))
+
+			addr = fmt.Sprintf("%s:0", bindHost)
+			ln, err = net.Listen("tcp", addr)
+			if err != nil {
+				return fmt.Errorf("failed to bind port: %w", err)
+			}
 		}
 	}
 	if tcpAddr, ok := ln.Addr().(*net.TCPAddr); ok && tcpAddr.Port != s.config.Port {

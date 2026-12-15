@@ -20,6 +20,7 @@ import (
 
 type HTTPDiscoveryConfig struct {
 	RequestTimeout time.Duration
+	DialContext    func(ctx context.Context, network, addr string) (net.Conn, error)
 }
 
 // preProbeTimeout bounds the TCP pre-probe before a register request is sent.
@@ -51,13 +52,17 @@ func NewHTTPDiscovery(config *HTTPDiscoveryConfig, dto model.RegisterDto, handle
 		logger = logging.NewQuiet()
 	}
 
+	dialFn := config.DialContext
+	if dialFn == nil {
+		dialFn = (&net.Dialer{
+			Timeout:   preProbeTimeout,
+			KeepAlive: 30 * time.Second,
+		}).DialContext
+	}
 	client := &http.Client{
 		Timeout: config.RequestTimeout,
 		Transport: &http.Transport{
-			DialContext: (&net.Dialer{
-				Timeout:   preProbeTimeout,
-				KeepAlive: 30 * time.Second,
-			}).DialContext,
+			DialContext:           dialFn,
 			TLSClientConfig:       clientTLSConfig(),
 			MaxIdleConns:          100,
 			IdleConnTimeout:       90 * time.Second,

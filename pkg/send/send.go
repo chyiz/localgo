@@ -47,6 +47,7 @@ type sendConfig struct {
 	rateLimit      int64
 	progress       func(file string, done, total int64)
 	nonInteractive bool
+	dialContext    func(ctx context.Context, network, addr string) (net.Conn, error)
 }
 
 type memFile struct {
@@ -107,6 +108,11 @@ func WithProgress(fn func(file string, done, total int64)) SendOption {
 // prompts, suitable for headless daemons and GUI frontends.
 func WithNonInteractive(enabled bool) SendOption {
 	return func(c *sendConfig) { c.nonInteractive = enabled }
+}
+
+// WithDialContext overrides the network dialer used for outbound HTTP/S connections.
+func WithDialContext(fn func(ctx context.Context, network, addr string) (net.Conn, error)) SendOption {
+	return func(c *sendConfig) { c.dialContext = fn }
 }
 
 // applyRemoteNameOverrides rewrites fileMap destinations for explicitly
@@ -346,6 +352,11 @@ func SendToDevice(ctx context.Context, cfg *config.Config, device *model.Device,
 		logger = logging.NewQuiet()
 	}
 
+	var sc sendConfig
+	for _, opt := range opts {
+		opt(&sc)
+	}
+
 	client := &http.Client{}
 	scheme := "http"
 
@@ -362,11 +373,28 @@ func SendToDevice(ctx context.Context, cfg *config.Config, device *model.Device,
 
 	if device.Protocol == "" {
 		addr := net.JoinHostPort(device.IP, strconv.Itoa(device.Port))
-		dialer := &net.Dialer{Timeout: 2 * time.Second}
-		conn, err := tls.DialWithDialer(dialer, "tcp", addr, &tls.Config{InsecureSkipVerify: true, GetClientCertificate: getClientCert})
-		if err == nil {
-			conn.Close()
-			device.Protocol = model.ProtocolTypeHTTPS
+		var rawConn net.Conn
+		var dialErr error
+		if sc.dialContext != nil {
+			dialCtx, dialCancel := context.WithTimeout(ctx, 2*time.Second)
+			rawConn, dialErr = sc.dialContext(dialCtx, "tcp", addr)
+			dialCancel()
+			if dialErr == nil {
+				tlsConn := tls.Client(rawConn, &tls.Config{InsecureSkipVerify: true, GetClientCertificate: getClientCert})
+				if hsErr := tlsConn.HandshakeContext(ctx); hsErr == nil {
+					tlsConn.Close()
+					device.Protocol = model.ProtocolTypeHTTPS
+				} else {
+					tlsConn.Close()
+				}
+			}
+		} else {
+			dialer := &net.Dialer{Timeout: 2 * time.Second}
+			conn, err := tls.DialWithDialer(dialer, "tcp", addr, &tls.Config{InsecureSkipVerify: true, GetClientCertificate: getClientCert})
+			if err == nil {
+				conn.Close()
+				device.Protocol = model.ProtocolTypeHTTPS
+			}
 		}
 	}
 
@@ -375,11 +403,13 @@ func SendToDevice(ctx context.Context, cfg *config.Config, device *model.Device,
 	if device.Protocol == model.ProtocolTypeHTTPS && device.Fingerprint == "" {
 		infoAddr := net.JoinHostPort(device.IP, strconv.Itoa(device.Port))
 		infoURL := fmt.Sprintf("https://%s/api/localsend/v2/info", infoAddr)
+		infoTr := &http.Transport{
+			TLSClientConfig: &tls.Config{InsecureSkipVerify: true, GetClientCertificate: getClientCert},
+			DialContext:     sc.dialContext,
+		}
 		infoClient := &http.Client{
-			Timeout: 5 * time.Second,
-			Transport: &http.Transport{
-				TLSClientConfig: &tls.Config{InsecureSkipVerify: true, GetClientCertificate: getClientCert},
-			},
+			Timeout:   5 * time.Second,
+			Transport: infoTr,
 		}
 		defer infoClient.CloseIdleConnections()
 		if resp, err := infoClient.Get(infoURL); err == nil {
@@ -414,14 +444,14 @@ func SendToDevice(ctx context.Context, cfg *config.Config, device *model.Device,
 		}
 		tr := &http.Transport{
 			TLSClientConfig: tlsConfig,
+			DialContext:     sc.dialContext,
 		}
 		client.Transport = tr
 		defer tr.CloseIdleConnections()
-	}
-
-	var sc sendConfig
-	for _, opt := range opts {
-		opt(&sc)
+	} else if sc.dialContext != nil {
+		tr := &http.Transport{DialContext: sc.dialContext}
+		client.Transport = tr
+		defer tr.CloseIdleConnections()
 	}
 
 	fileMap, err := getFilesWithRelativePaths(filePaths, sc.exclude)
