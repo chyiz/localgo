@@ -18,6 +18,37 @@ const multicastBurstCount = 3
 // multicastBurstInterval is the delay between consecutive bursts.
 const multicastBurstInterval = 30 * time.Millisecond
 
+// dialMulticastUDP dials the multicast UDP group, binding to InterfaceName's
+// IPv4 address and setting IP_MULTICAST_IF when InterfaceName is configured.
+func (md *MulticastDiscovery) dialMulticastUDP(addr *net.UDPAddr) (*net.UDPConn, error) {
+	var localAddr *net.UDPAddr
+	if md.config.InterfaceName != "" {
+		iface, err := network.InterfaceByName(md.config.InterfaceName)
+		if err == nil {
+			addrs, err := iface.Addrs()
+			if err == nil {
+				for _, a := range addrs {
+					if ipnet, ok := a.(*net.IPNet); ok && ipnet.IP.To4() != nil {
+						localAddr = &net.UDPAddr{IP: ipnet.IP.To4()}
+						break
+					}
+				}
+			}
+		}
+	}
+
+	conn, err := net.DialUDP("udp4", localAddr, addr)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create UDP connection: %w", err)
+	}
+	if localAddr != nil {
+		if err := setMulticastInterface(conn, localAddr.IP); err != nil {
+			md.logger.Warnf("Failed to set IP_MULTICAST_IF on %s (%s): %v", md.config.InterfaceName, localAddr.IP, err)
+		}
+	}
+	return conn, nil
+}
+
 // SendDiscoveryAnnouncement sends a multicast announcement
 func (md *MulticastDiscovery) SendDiscoveryAnnouncement() error {
 	announcementDto := md.dto
@@ -33,25 +64,9 @@ func (md *MulticastDiscovery) SendDiscoveryAnnouncement() error {
 		return fmt.Errorf("failed to resolve multicast address: %w", err)
 	}
 
-	var localAddr *net.UDPAddr
-	if md.config.InterfaceName != "" {
-		iface, err := network.InterfaceByName(md.config.InterfaceName)
-		if err == nil {
-			addrs, err := iface.Addrs()
-			if err == nil {
-				for _, a := range addrs {
-					if ipnet, ok := a.(*net.IPNet); ok && ipnet.IP.To4() != nil {
-						localAddr = &net.UDPAddr{IP: ipnet.IP}
-						break
-					}
-				}
-			}
-		}
-	}
-
-	conn, err := net.DialUDP("udp4", localAddr, addr)
+	conn, err := md.dialMulticastUDP(addr)
 	if err != nil {
-		return fmt.Errorf("failed to create UDP connection: %w", err)
+		return err
 	}
 	defer conn.Close()
 
@@ -101,9 +116,9 @@ func (md *MulticastDiscovery) SendDiscoveryResponse(targetAddr *net.UDPAddr, tar
 		return fmt.Errorf("failed to resolve multicast address: %w", err)
 	}
 
-	conn, err := net.DialUDP("udp4", nil, respAddr)
+	conn, err := md.dialMulticastUDP(respAddr)
 	if err != nil {
-		return fmt.Errorf("failed to create UDP connection: %w", err)
+		return err
 	}
 	defer conn.Close()
 
