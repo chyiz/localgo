@@ -51,7 +51,7 @@ func (md *MulticastDiscovery) dialMulticastUDP(addr *net.UDPAddr) (*net.UDPConn,
 
 // SendDiscoveryAnnouncement sends a multicast announcement
 func (md *MulticastDiscovery) SendDiscoveryAnnouncement() error {
-	announcementDto := md.dto
+	announcementDto := md.getDto()
 	announcementDto.Announce = true
 
 	data, err := json.Marshal(announcementDto)
@@ -79,7 +79,7 @@ func (md *MulticastDiscovery) SendDiscoveryAnnouncement() error {
 	}
 
 	md.logger.Debugf("Sent %d multicast announcement bursts as %s (fingerprint: %s) to %s",
-		multicastBurstCount, md.dto.Alias, getShortFingerprint(md.dto.Fingerprint), md.config.MulticastAddr)
+		multicastBurstCount, announcementDto.Alias, getShortFingerprint(announcementDto.Fingerprint), md.config.MulticastAddr)
 	return nil
 }
 
@@ -103,7 +103,7 @@ func (md *MulticastDiscovery) SendDiscoveryResponse(targetAddr *net.UDPAddr, tar
 	}
 
 	// 2. Fallback to UDP — send via multicast so every listener sees the response
-	responseDto := md.dto
+	responseDto := md.getDto()
 	responseDto.Announce = false
 
 	data, err := json.Marshal(responseDto)
@@ -172,7 +172,7 @@ func (md *MulticastDiscovery) handlePacket(data []byte, addr net.Addr) error {
 		return fmt.Errorf("failed to unmarshal packet: %w", err)
 	}
 
-	if dto.Fingerprint == md.dto.Fingerprint {
+	if dto.Fingerprint == md.getDto().Fingerprint {
 		return nil
 	}
 

@@ -18,6 +18,7 @@ import (
 type MulticastDiscovery struct {
 	config         *MulticastConfig
 	dto            model.MulticastDto
+	dtoMu          sync.RWMutex
 	devices        map[string]*model.Device
 	devicesMutex   sync.RWMutex
 	handlers       []func(*model.Device)
@@ -203,8 +204,16 @@ func (md *MulticastDiscovery) GetDevices() []*model.Device {
 	return devices
 }
 
+func (md *MulticastDiscovery) getDto() model.MulticastDto {
+	md.dtoMu.RLock()
+	defer md.dtoMu.RUnlock()
+	return md.dto
+}
+
 func (md *MulticastDiscovery) SetDto(dto model.MulticastDto) {
+	md.dtoMu.Lock()
 	md.dto = dto
+	md.dtoMu.Unlock()
 }
 
 func (md *MulticastDiscovery) SetHTTPDiscoverer(hd *HTTPDiscovery) {
