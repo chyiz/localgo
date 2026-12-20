@@ -1,3 +1,5 @@
+//go:build !headless
+
 package cli
 
 import (
@@ -253,5 +255,3 @@ func PickDevice(devices []*model.Device, private bool) *model.Device {
 	}
 	return selected
 }
-
-
