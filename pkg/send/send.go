@@ -37,6 +37,7 @@ type SendOption func(*sendConfig)
 
 type sendConfig struct {
 	memFiles []memFile
+	sources  []Source
 	// remoteNames overrides the filename the receiver sees for a local
 	// path (e.g. temp directory zips sent under a clean "<dir>.zip" name).
 	remoteNames    map[string]string
@@ -50,6 +51,22 @@ type sendConfig struct {
 	dialContext    func(ctx context.Context, network, addr string) (net.Conn, error)
 }
 
+// Source describes an already-opened, seekable upload stream so callers can validate
+// and pin a file descriptor once (preventing TOCTOU path swaps between validation,
+// hashing, and upload). Callers retain ownership of closing Reader.
+type Source struct {
+	FileName string
+	Size     int64
+	MimeType string    // optional; sniffed from initial bytes if empty
+	ModTime  time.Time // optional
+	Reader   io.ReadSeeker
+}
+
+type sourceUpload struct {
+	reader fileReader
+	size   int64
+}
+
 type memFile struct {
 	name    string
 	content []byte
@@ -59,6 +76,13 @@ type memFile struct {
 func WithInMemoryFile(name string, content []byte) SendOption {
 	return func(c *sendConfig) {
 		c.memFiles = append(c.memFiles, memFile{name: name, content: content})
+	}
+}
+
+// WithSources adds pre-opened seekable sources to the send batch.
+func WithSources(sources ...Source) SendOption {
+	return func(c *sendConfig) {
+		c.sources = append(c.sources, sources...)
 	}
 }
 
@@ -498,6 +522,7 @@ func SendToDevice(ctx context.Context, cfg *config.Config, device *model.Device,
 	filesDtoMap := make(map[string]model.FileDto)
 	filePathMap := make(map[string]string)
 	memReaders := make(map[string]*memReadSeekCloser)
+	sourceReaders := make(map[string]sourceUpload)
 	usedNames := make(map[string]int)
 
 	for filePath, remoteName := range fileMap {
@@ -572,6 +597,68 @@ func SendToDevice(ctx context.Context, cfg *config.Config, device *model.Device,
 
 		filesDtoMap[id] = fileDto
 		memReaders[id] = &memReadSeekCloser{bytes.NewReader(mf.content)}
+	}
+
+	for _, src := range sc.sources {
+		if src.Reader == nil {
+			return fmt.Errorf("source %q has nil reader", src.FileName)
+		}
+		if src.Size < 0 {
+			return fmt.Errorf("source %q has negative size", src.FileName)
+		}
+		if _, err := src.Reader.Seek(0, io.SeekStart); err != nil {
+			return fmt.Errorf("failed to seek source %s: %w", src.FileName, err)
+		}
+		contentType := strings.TrimSpace(src.MimeType)
+		if contentType == "" {
+			sniffLen := int64(512)
+			if src.Size < sniffLen {
+				sniffLen = src.Size
+			}
+			buf := make([]byte, sniffLen)
+			n, _ := io.ReadFull(src.Reader, buf)
+			contentType = http.DetectContentType(buf[:n])
+			if _, err := src.Reader.Seek(0, io.SeekStart); err != nil {
+				return fmt.Errorf("failed to rewind source %s: %w", src.FileName, err)
+			}
+		}
+
+		remoteName := src.FileName
+		if cfg.Private {
+			remoteName = uniqueAnonymizedName(anonymizeFileName(contentType), usedNames)
+		}
+
+		var metadataPtr *model.FileMetadata
+		if !cfg.Private && !src.ModTime.IsZero() {
+			modTime := src.ModTime.Format(time.RFC3339)
+			metadataPtr = &model.FileMetadata{Modified: &modTime}
+		}
+
+		id := uuid.NewString()
+		fileDto := model.FileDto{
+			ID:       id,
+			FileName: remoteName,
+			Size:     src.Size,
+			FileType: contentType,
+			Metadata: metadataPtr,
+		}
+		if sc.verify {
+			h := sha256.New()
+			if _, err := io.Copy(h, io.LimitReader(src.Reader, src.Size)); err != nil {
+				return fmt.Errorf("failed to hash source %s: %w", src.FileName, err)
+			}
+			if _, err := src.Reader.Seek(0, io.SeekStart); err != nil {
+				return fmt.Errorf("failed to rewind source %s: %w", src.FileName, err)
+			}
+			sum := hex.EncodeToString(h.Sum(nil))
+			fileDto.SHA256 = &sum
+		}
+
+		filesDtoMap[id] = fileDto
+		sourceReaders[id] = sourceUpload{
+			reader: nopCloseReadSeeker{src.Reader},
+			size:   src.Size,
+		}
 	}
 
 	infoAlias := cfg.Alias
@@ -698,6 +785,49 @@ func SendToDevice(ctx context.Context, cfg *config.Config, device *model.Device,
 				}
 				cli.EmitEvent(cli.IPCEvent{Type: cli.EventFileComplete, File: name, Bytes: sz, Total: sz, Percent: 100})
 			}(fileID, token, reader, fileSize, displayName, trackProgress)
+		} else if srcEntry, ok := sourceReaders[fileID]; ok {
+			displayName := filesDtoMap[fileID].FileName
+			fileSize := srcEntry.size
+			var trackProgress func(int64)
+			if mp != nil {
+				trackProgress = mp.AddBar(displayName, fileSize)
+			}
+			if cli.JSONMode() {
+				trackProgress = cli.EmitProgressTracker(displayName, fileSize, trackProgress)
+				cli.EmitEvent(cli.IPCEvent{Type: cli.EventTransferStart, File: displayName, Total: fileSize})
+			}
+			if sc.progress != nil {
+				prev := trackProgress
+				name, sz, cb := displayName, fileSize, sc.progress
+				trackProgress = func(done int64) {
+					if prev != nil {
+						prev(done)
+					}
+					cb(name, done, sz)
+				}
+			}
+
+			wg.Add(1)
+			go func(fID, tkn string, rdr fileReader, sz int64, name string, track func(int64)) {
+				defer wg.Done()
+
+				sem <- struct{}{}
+				defer func() { <-sem }()
+
+				if _, seekErr := rdr.Seek(0, io.SeekStart); seekErr != nil {
+					errCh <- fmt.Errorf("failed to seek %s: %w", name, seekErr)
+					return
+				}
+				logger.Infof("Uploading source: %s", name)
+				err := uploadStream(ctx, client, device, rdr, sz, fID, prepareResponse.SessionID, tkn, scheme, cfg.PIN, track, logger, uploadOpts)
+				if err != nil {
+					logger.Errorf("Failed to upload %s: %v", name, err)
+					cli.EmitEvent(cli.IPCEvent{Type: cli.EventError, File: name, Error: err.Error()})
+					errCh <- fmt.Errorf("failed to upload %s: %w", name, err)
+					return
+				}
+				cli.EmitEvent(cli.IPCEvent{Type: cli.EventFileComplete, File: name, Bytes: sz, Total: sz, Percent: 100})
+			}(fileID, token, srcEntry.reader, fileSize, displayName, trackProgress)
 		} else if filePath, exists := filePathMap[fileID]; exists {
 			var fileSize int64
 			if fi, err := os.Stat(filePath); err == nil {
@@ -825,11 +955,21 @@ func doPrepare(ctx context.Context, client *http.Client, device *model.Device, s
 
 	if status == http.StatusUnauthorized {
 		if nonInteractive {
-			return nil, pin, fmt.Errorf("prepare request failed with status: %s (PIN required)", http.StatusText(status))
+			return nil, pin, &HTTPStatusError{
+				Stage:      "prepare",
+				StatusCode: status,
+				StatusText: http.StatusText(status),
+				Detail:     "PIN required",
+			}
 		}
 		entered, ok := promptForPIN(fmt.Sprintf("%s requires a PIN", device.Alias))
 		if !ok {
-			return nil, pin, fmt.Errorf("prepare request failed with status: %s (PIN required)", http.StatusText(status))
+			return nil, pin, &HTTPStatusError{
+				Stage:      "prepare",
+				StatusCode: status,
+				StatusText: http.StatusText(status),
+				Detail:     "PIN required",
+			}
 		}
 		pin = entered
 		logger.Infof("Retrying prepare-upload with receiver-provided PIN")
@@ -844,7 +984,11 @@ func doPrepare(ctx context.Context, client *http.Client, device *model.Device, s
 	case http.StatusOK:
 		// fall through to decode
 	default:
-		return nil, pin, fmt.Errorf("prepare request failed with status: %d %s", status, http.StatusText(status))
+		return nil, pin, &HTTPStatusError{
+			Stage:      "prepare",
+			StatusCode: status,
+			StatusText: http.StatusText(status),
+		}
 	}
 
 	var prepareResponse model.PrepareUploadResponseDto

@@ -25,7 +25,14 @@ type memReadSeekCloser struct {
 
 func (m *memReadSeekCloser) Close() error { return nil }
 
-// fileReader is satisfied by both *os.File and *memReadSeekCloser.
+// nopCloseReadSeeker wraps an io.ReadSeeker so uploadStream does not close caller-owned fds.
+type nopCloseReadSeeker struct {
+	io.ReadSeeker
+}
+
+func (nopCloseReadSeeker) Close() error { return nil }
+
+// fileReader is satisfied by *os.File, *memReadSeekCloser, and nopCloseReadSeeker.
 type fileReader interface {
 	io.ReadSeeker
 	io.Closer
@@ -41,14 +48,33 @@ type noopCloser struct{}
 
 func (noopCloser) Close() error { return nil }
 
-// uploadStatusError reports a non-200 receiver response.
-type uploadStatusError struct {
-	status     int
-	statusText string
+// HTTPStatusError reports a non-success HTTP status returned by a LocalSend receiver
+// during /prepare-upload or /upload.
+type HTTPStatusError struct {
+	Stage      string // "prepare" or "upload"
+	StatusCode int
+	StatusText string
+	Detail     string
 }
 
-func (e *uploadStatusError) Error() string {
-	return "upload request failed with status: " + e.statusText
+func (e *HTTPStatusError) Error() string {
+	switch e.Stage {
+	case "prepare":
+		if e.Detail != "" {
+			return fmt.Sprintf("prepare request failed with status: %s (%s)", e.StatusText, e.Detail)
+		}
+		return fmt.Sprintf("prepare request failed with status: %d %s", e.StatusCode, e.StatusText)
+	case "upload":
+		if e.StatusCode == http.StatusUnprocessableEntity {
+			return "upload rejected: receiver failed integrity verification (422 Unprocessable Entity)"
+		}
+		return "upload request failed with status: " + e.StatusText
+	default:
+		if e.Detail != "" {
+			return fmt.Sprintf("request failed with status: %d %s (%s)", e.StatusCode, e.StatusText, e.Detail)
+		}
+		return fmt.Sprintf("request failed with status: %d %s", e.StatusCode, e.StatusText)
+	}
 }
 
 func uploadFile(ctx context.Context, client *http.Client, device *model.Device, filePath, fileID, sessionID, token, scheme, pin string, trackProgress func(int64), logger *logging.Logger, opts uploadOptions) error {
@@ -111,6 +137,9 @@ func uploadAttempt(ctx context.Context, client *http.Client, device *model.Devic
 	}
 
 	var src io.Reader = r
+	if size >= 0 {
+		src = io.LimitReader(r, size)
+	}
 	if limiter != nil {
 		src = ratelimit.NewReaderWithLimiter(ctx, src, limiter)
 	}
@@ -143,10 +172,11 @@ func uploadAttempt(ctx context.Context, client *http.Client, device *model.Devic
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		if resp.StatusCode == http.StatusUnprocessableEntity {
-			return fmt.Errorf("upload rejected: receiver failed integrity verification (422 Unprocessable Entity)")
+		return &HTTPStatusError{
+			Stage:      "upload",
+			StatusCode: resp.StatusCode,
+			StatusText: resp.Status,
 		}
-		return &uploadStatusError{status: resp.StatusCode, statusText: resp.Status}
 	}
 	return nil
 }
@@ -157,9 +187,9 @@ func isRetryableUpload(err error, ctx context.Context) bool {
 	if ctx.Err() != nil {
 		return false
 	}
-	var se *uploadStatusError
+	var se *HTTPStatusError
 	if errors.As(err, &se) {
-		return se.status >= 500
+		return se.StatusCode >= 500
 	}
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return false
