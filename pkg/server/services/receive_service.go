@@ -1,6 +1,7 @@
 package services
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"sync"
@@ -38,6 +39,8 @@ type ActiveReceiveSession struct {
 	// removed; sessions idle for longer than sessionIdleTimeout are expired.
 	LastActivity time.Time
 	Progress     *cli.MultiProgress
+	ctx          context.Context
+	cancel       context.CancelFunc
 }
 
 // ActiveFile represents a file in an active session.
@@ -102,6 +105,9 @@ func (s *ReceiveService) expireIdleSessions(now time.Time) {
 		if session.hasUploadInProgress() || now.Sub(session.LastActivity) <= sessionIdleTimeout {
 			continue
 		}
+		if session.cancel != nil {
+			session.cancel()
+		}
 		if session.Progress != nil {
 			session.Progress.Abort()
 			go session.Progress.Wait()
@@ -121,9 +127,17 @@ func (session *ActiveReceiveSession) hasUploadInProgress() bool {
 	return false
 }
 
-// CreateSession creates a new receive session.
+// CreateSession creates a new receive session with a freshly generated session ID.
 // Returns an error if another session is already active (409 Blocked by another session).
 func (s *ReceiveService) CreateSession(sender model.DeviceInfo, files map[string]model.FileDto) (*ActiveReceiveSession, error) {
+	return s.CreateSessionWithID("", sender, files)
+}
+
+// CreateSessionWithID creates a new receive session using the provided sessionID (or a
+// newly generated UUID when sessionID is empty). Embedders using the external pending
+// transfer hook pass the pendingId here so pending, progress, complete, and cancel events
+// share one stable identifier.
+func (s *ReceiveService) CreateSessionWithID(sessionID string, sender model.DeviceInfo, files map[string]model.FileDto) (*ActiveReceiveSession, error) {
 	s.sessionMutex.Lock()
 	defer s.sessionMutex.Unlock()
 
@@ -131,7 +145,9 @@ func (s *ReceiveService) CreateSession(sender model.DeviceInfo, files map[string
 		return nil, fmt.Errorf("another session is already active")
 	}
 
-	sessionId := uuid.NewString()
+	if sessionID == "" {
+		sessionID = uuid.NewString()
+	}
 	sessionFiles := make(map[string]ActiveFile)
 	for fileId, fileDto := range files {
 		token := uuid.NewString()
@@ -141,18 +157,39 @@ func (s *ReceiveService) CreateSession(sender model.DeviceInfo, files map[string
 		}
 	}
 
+	sessCtx, sessCancel := context.WithCancel(context.Background())
 	session := &ActiveReceiveSession{
-		SessionID:    sessionId,
+		SessionID:    sessionID,
 		Sender:       sender,
 		Files:        sessionFiles,
 		CreatedAt:    time.Now(),
 		LastActivity: time.Now(),
 		Progress:     cli.NewMultiProgress(int64(len(files))),
+		ctx:          sessCtx,
+		cancel:       sessCancel,
 	}
 
-	s.sessions[sessionId] = session
+	s.sessions[sessionID] = session
 
 	return session, nil
+}
+
+// SessionContext returns the cancellation context for an active receive session.
+// If the session does not exist, a pre-cancelled context is returned.
+func (s *ReceiveService) SessionContext(sessionID string) context.Context {
+	s.sessionMutex.RLock()
+	session, ok := s.sessions[sessionID]
+	var ctx context.Context
+	if ok {
+		ctx = session.ctx
+	}
+	s.sessionMutex.RUnlock()
+	if ctx != nil {
+		return ctx
+	}
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	return cancelled
 }
 
 // GetSession returns a legacy session if one exists (for backward compatibility).
@@ -195,8 +232,9 @@ func (s *ReceiveService) copySession(orig *ActiveReceiveSession) *ActiveReceiveS
 	return copySession
 }
 
-// CloseSession closes a specific session.
-func (s *ReceiveService) CloseSession(sessionID string) {
+// CancelSession removes a specific session, cancels its session context (aborting any
+// in-flight uploads), and aborts its progress bars. Returns true if the session existed.
+func (s *ReceiveService) CancelSession(sessionID string) bool {
 	s.sessionMutex.Lock()
 	session, ok := s.sessions[sessionID]
 	if ok {
@@ -204,12 +242,24 @@ func (s *ReceiveService) CloseSession(sessionID string) {
 	}
 	s.sessionMutex.Unlock()
 
-	if ok && session.Progress != nil {
+	if !ok {
+		return false
+	}
+	if session.cancel != nil {
+		session.cancel()
+	}
+	if session.Progress != nil {
 		// A cancelled/partial transfer's bars never reach their total, so
 		// abort them instead of force-completing (which would block here).
 		session.Progress.Abort()
 		go session.Progress.Wait()
 	}
+	return true
+}
+
+// CloseSession closes a specific session.
+func (s *ReceiveService) CloseSession(sessionID string) {
+	_ = s.CancelSession(sessionID)
 }
 
 // ClaimFile atomically validates session, sender IP, file ID, and token,
@@ -260,9 +310,14 @@ func (s *ReceiveService) CompleteFile(sessionID, fileID string) {
 	}
 	s.sessionMutex.Unlock()
 
-	if sessionEmpty && session.Progress != nil {
-		session.Progress.ForceComplete()
-		go session.Progress.Wait()
+	if sessionEmpty {
+		if session.cancel != nil {
+			session.cancel()
+		}
+		if session.Progress != nil {
+			session.Progress.ForceComplete()
+			go session.Progress.Wait()
+		}
 	}
 }
 
@@ -302,6 +357,9 @@ func (s *ReceiveService) CloseAllSessions() {
 	defer s.sessionMutex.Unlock()
 
 	for id, session := range s.sessions {
+		if session.cancel != nil {
+			session.cancel()
+		}
 		if session.Progress != nil {
 			session.Progress.Abort()
 			go session.Progress.Wait()
@@ -328,8 +386,13 @@ func (s *ReceiveService) RemoveFileFromSession(sessionID, fileID string) {
 
 	// A file removed without completing its bar would never finish, so abort
 	// rather than force-complete (which would leak the renderer goroutine).
-	if sessionEmpty && session.Progress != nil {
-		session.Progress.Abort()
-		go session.Progress.Wait()
+	if sessionEmpty {
+		if session.cancel != nil {
+			session.cancel()
+		}
+		if session.Progress != nil {
+			session.Progress.Abort()
+			go session.Progress.Wait()
+		}
 	}
 }

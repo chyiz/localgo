@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/bethropolis/localgo/pkg/cli"
@@ -47,6 +48,8 @@ type Server struct {
 	// interactive terminal prompt.
 	transferHook    bool
 	pendingRegistry *handlers.PendingRegistry
+	handlerMu       sync.RWMutex
+	receiveHandler  *handlers.ReceiveHandler
 	// eventBroker, when set, receives transfer activity for IPC/SSE streaming.
 	eventBroker *events.Broker
 	// customListener, when set via SetListener, is used instead of net.Listen.
@@ -73,7 +76,24 @@ func (s *Server) SetTransferHookEnabled(enabled bool) {
 // PendingRegistry returns the transfer-decision registry, or nil unless the
 // transfer hook was enabled before Start.
 func (s *Server) PendingRegistry() *handlers.PendingRegistry {
+	s.handlerMu.RLock()
+	defer s.handlerMu.RUnlock()
 	return s.pendingRegistry
+}
+
+// CancelSession cancels an active inbound receive session, aborting any in-flight
+// /upload requests and publishing a transfer_cancelled event (by="receiver").
+func (s *Server) CancelSession(sessionID string) bool {
+	s.handlerMu.RLock()
+	rh := s.receiveHandler
+	s.handlerMu.RUnlock()
+	if rh != nil {
+		return rh.CancelSession(sessionID)
+	}
+	if s.receiveService != nil {
+		return s.receiveService.CancelSession(sessionID)
+	}
+	return false
 }
 
 // RequestShutdown asks a running Start loop to shut down. Safe to call from
@@ -227,9 +247,12 @@ func (s *Server) configureRoutes() {
 
 	receiveHandler := handlers.NewReceiveHandler(s.config, s.receiveService, s.historyLog, s.shutdownCtx, s.logger)
 	receiveHandler.SetEventBroker(s.eventBroker)
+	s.handlerMu.Lock()
+	s.receiveHandler = receiveHandler
 	if s.transferHook {
 		s.pendingRegistry = receiveHandler.EnableTransferHook()
 	}
+	s.handlerMu.Unlock()
 	s.router.HandleFunc("POST /api/localsend/v1/prepare-upload", receiveHandler.PrepareUploadHandlerV1)
 	s.router.HandleFunc("POST /api/localsend/v2/prepare-upload", receiveHandler.PrepareUploadHandlerV2)
 	s.router.HandleFunc("POST /api/localsend/v3/prepare-upload", receiveHandler.PrepareUploadHandlerV2)

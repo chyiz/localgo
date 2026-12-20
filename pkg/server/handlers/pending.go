@@ -138,11 +138,12 @@ func pendingFilesFromDTO(files map[string]model.FileDto) []PendingFile {
 
 // awaitIPCDecision registers a pending transfer and waits for an external
 // decision, the timeout, or server shutdown — whichever comes first.
-// It always fails closed (false). Callers pass already-sanitized display
-// values (see sanitizeName / cli.Sanitize at the prepare boundary).
-func (h *ReceiveHandler) awaitIPCDecision(t PendingTransfer, timeout time.Duration) bool {
+// It returns (pendingID, accepted) and always fails closed (false).
+// Callers pass already-sanitized display values (see sanitizeName / cli.Sanitize
+// at the prepare boundary).
+func (h *ReceiveHandler) awaitIPCDecision(t PendingTransfer, timeout time.Duration) (string, bool) {
 	if h.pending == nil {
-		return false
+		return "", false
 	}
 	id, ch := h.pending.Add(t)
 	defer h.pending.Remove(id)
@@ -157,12 +158,12 @@ func (h *ReceiveHandler) awaitIPCDecision(t PendingTransfer, timeout time.Durati
 		if !accept {
 			h.publishEvent(events.TypeTransferRejected, map[string]string{"pendingId": id})
 		}
-		return accept
+		return id, accept
 	case <-time.After(timeout):
 		h.logger.Warnf("External decision timeout for %s, rejecting", id)
 		h.publishEvent(events.TypeTransferRejected, map[string]string{"pendingId": id, "reason": "timeout"})
-		return false
+		return id, false
 	case <-h.shutdownCtx.Done():
-		return false
+		return id, false
 	}
 }

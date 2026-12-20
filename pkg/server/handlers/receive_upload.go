@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/bethropolis/localgo/pkg/clipboard"
 	"github.com/bethropolis/localgo/pkg/events"
@@ -105,7 +106,7 @@ func (h *ReceiveHandler) UploadHandlerV2(w http.ResponseWriter, r *http.Request)
 		if trackProgress != nil {
 			trackProgress(bytesWritten)
 		}
-		h.publishProgress(rawFileName, bytesWritten, dto.Size)
+		h.publishProgress(reqSessionId, rawFileName, bytesWritten, dto.Size)
 	}
 
 	// --- Body Size Limit ---
@@ -119,8 +120,20 @@ func (h *ReceiveHandler) UploadHandlerV2(w http.ResponseWriter, r *http.Request)
 	if h.config.MaxFileSize > 0 && limit > h.config.MaxFileSize {
 		limit = h.config.MaxFileSize
 	}
+	sessCtx := h.receiveService.SessionContext(reqSessionId)
+	uploadCtx, cancelUpload := context.WithCancel(r.Context())
+	defer cancelUpload()
+	stopShutdown := context.AfterFunc(h.shutdownCtx, cancelUpload)
+	defer stopShutdown()
+	rc := http.NewResponseController(w)
+	stopSess := context.AfterFunc(sessCtx, func() {
+		cancelUpload()
+		_ = rc.SetReadDeadline(time.Now())
+	})
+	defer stopSess()
+
 	bodyReader := io.LimitReader(r.Body, limit)
-	bodyReader = &shutdownAwareReader{Reader: bodyReader, ctx: h.shutdownCtx}
+	bodyReader = &shutdownAwareReader{Reader: bodyReader, ctx: uploadCtx}
 	defer r.Body.Close()
 
 	var modified, accessed *string
@@ -180,7 +193,7 @@ func (h *ReceiveHandler) UploadHandlerV2(w http.ResponseWriter, r *http.Request)
 			return
 		}
 		h.receiveService.CompleteFile(reqSessionId, reqFileId)
-		h.publishComplete(rawFileName, sender.Alias, sender.IP, savedPath, dto.Size, dto.FileType)
+		h.publishComplete(reqSessionId, rawFileName, sender.Alias, sender.IP, savedPath, dto.Size, dto.FileType)
 		if h.receiveService.GetSessionByID(reqSessionId) == nil {
 			h.openDownloadDir()
 		}
@@ -253,10 +266,25 @@ func (h *ReceiveHandler) UploadHandlerV2(w http.ResponseWriter, r *http.Request)
 			httputil.RespondError(w, http.StatusUnprocessableEntity, "Checksum mismatch: file failed integrity verification")
 			return
 		}
+		if sessCtx.Err() != nil {
+			h.logger.Infof("Upload aborted for cancelled session %s (file %s)", reqSessionId, dto.FileName)
+			httputil.RespondError(w, http.StatusForbidden, "Session cancelled")
+			return
+		}
 		h.logger.Errorf("Error saving file %s (ID: %s): %v", dto.FileName, reqFileId, err)
 		h.receiveService.FailFile(reqSessionId, reqFileId)
 		h.logTransfer(sender.Alias, sender.IP, rawFileName, destinationPath, dto.Size, dto.FileType, history.StatusFailed)
 		httputil.RespondError(w, http.StatusInternalServerError, "Failed to save file")
+		return
+	}
+
+	// If the session was cancelled while finalizing the file, discard it instead of reporting completion.
+	if sessCtx.Err() != nil {
+		if reserved {
+			_ = os.Remove(destinationPath)
+		}
+		h.logger.Infof("Discarded file %s for cancelled session %s", dto.FileName, reqSessionId)
+		httputil.RespondError(w, http.StatusForbidden, "Session cancelled")
 		return
 	}
 
@@ -268,7 +296,7 @@ func (h *ReceiveHandler) UploadHandlerV2(w http.ResponseWriter, r *http.Request)
 	}
 	h.logTransfer(sender.Alias, sender.IP, rawFileName, destinationPath, dto.Size, dto.FileType, history.StatusReceived)
 	h.runExecHook(destinationPath, rawFileName, sender.Alias, sender.IP, dto.Size)
-	h.publishComplete(rawFileName, sender.Alias, sender.IP, destinationPath, dto.Size, dto.FileType)
+	h.publishComplete(reqSessionId, rawFileName, sender.Alias, sender.IP, destinationPath, dto.Size, dto.FileType)
 	w.WriteHeader(http.StatusOK)
 }
 
@@ -339,7 +367,7 @@ func (h *ReceiveHandler) ReceiveWebUploads(w http.ResponseWriter, r *http.Reques
 		res.Saved = append(res.Saved, dest)
 		h.logTransfer(senderAlias, senderIP, name, dest, n, "application/octet-stream", history.StatusReceived)
 		h.runExecHook(dest, name, senderAlias, senderIP, n)
-		h.publishComplete(name, senderAlias, senderIP, dest, n, "application/octet-stream")
+		h.publishComplete("", name, senderAlias, senderIP, dest, n, "application/octet-stream")
 	}
 	return res, nil
 }
@@ -422,49 +450,74 @@ func (h *ReceiveHandler) ReceiveWebText(w http.ResponseWriter, r *http.Request, 
 // events, keeping SSE traffic bounded for large files.
 const progressEventStep = 1
 
+// clearProgressForSession removes throttled progress markers belonging to sessionID.
+func (h *ReceiveHandler) clearProgressForSession(sessionID string) {
+	if sessionID == "" {
+		return
+	}
+	prefix := sessionID + "\x00"
+	h.progressMu.Lock()
+	for k := range h.lastProgress {
+		if strings.HasPrefix(k, prefix) {
+			delete(h.lastProgress, k)
+		}
+	}
+	h.progressMu.Unlock()
+}
+
 // publishProgress streams a throttled progress event for a file.
-func (h *ReceiveHandler) publishProgress(fileName string, written, total int64) {
+func (h *ReceiveHandler) publishProgress(sessionID, fileName string, written, total int64) {
 	if h.broker == nil {
 		return
 	}
+	key := sessionID + "\x00" + fileName
 	var percent float64
 	if total > 0 {
 		percent = float64(written) / float64(total) * 100
 		marker := int64(percent / progressEventStep)
 		h.progressMu.Lock()
-		prev, seen := h.lastProgress[fileName]
+		prev, seen := h.lastProgress[key]
 		// Always publish the final byte count.
 		if seen && marker == prev && written < total {
 			h.progressMu.Unlock()
 			return
 		}
-		h.lastProgress[fileName] = marker
+		h.lastProgress[key] = marker
 		h.progressMu.Unlock()
 	}
-	h.broker.Publish(events.TypeTransferProgress, map[string]interface{}{
+	payload := map[string]interface{}{
 		"file":    fileName,
 		"bytes":   written,
 		"total":   total,
 		"percent": percent,
-	})
+	}
+	if sessionID != "" {
+		payload["sessionId"] = sessionID
+	}
+	h.broker.Publish(events.TypeTransferProgress, payload)
 }
 
 // publishComplete streams the terminal event for a finished transfer.
-func (h *ReceiveHandler) publishComplete(fileName, senderAlias, senderIP, path string, size int64, fileType string) {
+func (h *ReceiveHandler) publishComplete(sessionID, fileName, senderAlias, senderIP, path string, size int64, fileType string) {
 	if h.broker == nil {
 		return
 	}
+	key := sessionID + "\x00" + fileName
 	h.progressMu.Lock()
-	delete(h.lastProgress, fileName)
+	delete(h.lastProgress, key)
 	h.progressMu.Unlock()
-	h.broker.Publish(events.TypeTransferComplete, map[string]interface{}{
+	payload := map[string]interface{}{
 		"file":        fileName,
 		"senderAlias": senderAlias,
 		"senderIp":    senderIP,
 		"path":        path,
 		"size":        size,
 		"fileType":    fileType,
-	})
+	}
+	if sessionID != "" {
+		payload["sessionId"] = sessionID
+	}
+	h.broker.Publish(events.TypeTransferComplete, payload)
 }
 
 // saveTextAsFileTo saves text content as a file when clipboard is unavailable or text is too large.

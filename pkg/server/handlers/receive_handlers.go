@@ -17,6 +17,7 @@ import (
 	"github.com/bethropolis/localgo/pkg/cli"
 	"github.com/bethropolis/localgo/pkg/clipboard"
 	"github.com/bethropolis/localgo/pkg/config"
+	"github.com/bethropolis/localgo/pkg/events"
 	"github.com/bethropolis/localgo/pkg/history"
 	"github.com/bethropolis/localgo/pkg/httputil"
 	"github.com/bethropolis/localgo/pkg/logging"
@@ -156,6 +157,7 @@ func (h *ReceiveHandler) PrepareUploadHandlerV2(w http.ResponseWriter, r *http.R
 
 	if clipboardMessage != "" {
 		h.logger.Infof("Clipboard message from %s", cli.Sanitize(requestDto.Info.Alias))
+		var clipPendingID string
 		if !h.config.AutoAccept {
 			isTrusted := false
 			if sender.Fingerprint != "" && len(h.config.TrustedFingerprints) > 0 {
@@ -168,7 +170,8 @@ func (h *ReceiveHandler) PrepareUploadHandlerV2(w http.ResponseWriter, r *http.R
 			}
 			if !isTrusted {
 				if h.pending != nil {
-					accepted := h.awaitIPCDecision(PendingTransfer{
+					var accepted bool
+					clipPendingID, accepted = h.awaitIPCDecision(PendingTransfer{
 						SenderAlias:        cli.Sanitize(requestDto.Info.Alias),
 						SenderIP:           senderIP,
 						SenderFingerprint:  sender.Fingerprint,
@@ -217,7 +220,7 @@ func (h *ReceiveHandler) PrepareUploadHandlerV2(w http.ResponseWriter, r *http.R
 				}
 				h.logTransfer(sanitizedAlias, senderIP, "<clipboard>", "<clipboard>", int64(len(clipboardMessage)), "text/plain", history.StatusClipboard)
 				h.runExecHook("<clipboard>", "<clipboard>", sanitizedAlias, senderIP, int64(len(clipboardMessage)))
-				h.publishComplete("<clipboard>", sanitizedAlias, senderIP, "<clipboard>", int64(len(clipboardMessage)), "text/plain")
+				h.publishComplete(clipPendingID, "<clipboard>", sanitizedAlias, senderIP, "<clipboard>", int64(len(clipboardMessage)), "text/plain")
 				w.WriteHeader(http.StatusNoContent)
 				return
 			}
@@ -237,7 +240,7 @@ func (h *ReceiveHandler) PrepareUploadHandlerV2(w http.ResponseWriter, r *http.R
 		}
 		h.logTransfer(sanitizedAlias, senderIP, "clipboard.txt", clipboardFilePath, int64(len(clipboardMessage)), "text/plain", history.StatusClipboard)
 		h.runExecHook(clipboardFilePath, "clipboard.txt", sanitizedAlias, senderIP, int64(len(clipboardMessage)))
-		h.publishComplete("clipboard.txt", sanitizedAlias, senderIP, clipboardFilePath, int64(len(clipboardMessage)), "text/plain")
+		h.publishComplete(clipPendingID, "clipboard.txt", sanitizedAlias, senderIP, clipboardFilePath, int64(len(clipboardMessage)), "text/plain")
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
@@ -285,6 +288,7 @@ func (h *ReceiveHandler) PrepareUploadHandlerV2(w http.ResponseWriter, r *http.R
 	h.logger.Infof("PrepareUpload request from %s (%s) for %d files:", cli.Sanitize(requestDto.Info.Alias), r.RemoteAddr, len(requestDto.Files))
 
 	// --- Interactive Accept/Reject Prompt ---
+	var pendingID string
 	if !h.config.AutoAccept {
 		// Check if sender fingerprint is in trusted_fingerprints whitelist
 		isTrusted := false
@@ -300,7 +304,7 @@ func (h *ReceiveHandler) PrepareUploadHandlerV2(w http.ResponseWriter, r *http.R
 		if !isTrusted {
 			var accepted bool
 			if h.pending != nil {
-				accepted = h.awaitIPCDecision(PendingTransfer{
+				pendingID, accepted = h.awaitIPCDecision(PendingTransfer{
 					SenderAlias:        sender.Alias,
 					SenderIP:           sender.IP,
 					SenderFingerprint:  sender.Fingerprint,
@@ -328,7 +332,9 @@ func (h *ReceiveHandler) PrepareUploadHandlerV2(w http.ResponseWriter, r *http.R
 	}
 
 	// --- Simulate Acceptance & Create Session ---
-	session, err := h.receiveService.CreateSession(sender, requestDto.Files)
+	// Reuse pendingID as the session ID when accepted via the external transfer hook
+	// so pending, progress, complete, and cancel events share one stable identifier.
+	session, err := h.receiveService.CreateSessionWithID(pendingID, sender, requestDto.Files)
 	if err != nil {
 		httputil.RespondError(w, http.StatusConflict, "Blocked by another session") // 409 Conflict
 		return
@@ -368,10 +374,13 @@ func (h *ReceiveHandler) CancelHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	session := h.receiveService.GetSessionByID(reqSessionId)
-	if session != nil {
-		h.logger.Infof("Canceling session %s at user request.", reqSessionId)
-		h.receiveService.CloseSession(reqSessionId)
+	if h.receiveService.CancelSession(reqSessionId) {
+		h.logger.Infof("Canceling session %s at sender request.", reqSessionId)
+		h.clearProgressForSession(reqSessionId)
+		h.publishEvent(events.TypeTransferCancelled, map[string]string{
+			"sessionId": reqSessionId,
+			"by":        "sender",
+		})
 		h.openDownloadDir()
 	} else {
 		// Session is already gone (completed or previously cancelled).
@@ -380,6 +389,23 @@ func (h *ReceiveHandler) CancelHandler(w http.ResponseWriter, r *http.Request) {
 		h.logger.Infof("/cancel received for already-closed session %s — treating as success.", reqSessionId)
 	}
 	w.WriteHeader(http.StatusOK)
+}
+
+// CancelSession cancels an active inbound session from the receiver side, aborting
+// any in-flight /upload requests and publishing a transfer_cancelled event.
+func (h *ReceiveHandler) CancelSession(sessionID string) bool {
+	if sessionID == "" {
+		return false
+	}
+	if !h.receiveService.CancelSession(sessionID) {
+		return false
+	}
+	h.clearProgressForSession(sessionID)
+	h.publishEvent(events.TypeTransferCancelled, map[string]string{
+		"sessionId": sessionID,
+		"by":        "receiver",
+	})
+	return true
 }
 
 // verifiedClientCertFingerprint returns the lowercase hex SHA-256 fingerprint

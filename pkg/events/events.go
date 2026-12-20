@@ -14,11 +14,12 @@ import (
 
 // Event types published by the broker.
 const (
-	TypeTransferPending  = "transfer_pending"
-	TypeTransferProgress = "transfer_progress"
-	TypeTransferComplete = "transfer_complete"
-	TypeTransferRejected = "transfer_rejected"
-	TypeDeviceDiscovered = "device_discovered"
+	TypeTransferPending   = "transfer_pending"
+	TypeTransferProgress  = "transfer_progress"
+	TypeTransferComplete  = "transfer_complete"
+	TypeTransferRejected  = "transfer_rejected"
+	TypeTransferCancelled = "transfer_cancelled"
+	TypeDeviceDiscovered  = "device_discovered"
 )
 
 // Event is a single broker message.
